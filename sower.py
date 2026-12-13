@@ -18,13 +18,13 @@ import logging
 from datetime import timedelta
 from pathlib import Path
 
-MEDIA_DIRS = [Path("/app/media"), Path("/app/data/media")]   # 1) из репозитория (media/ в GitHub), 2) volume через файловый менеджер
+MEDIA_DIRS = [Path(__file__).resolve().parent / "media", Path("/app/data/media")]
 MEDIA_DIR = MEDIA_DIRS[0]
 
 def find_media(fname: str) -> Path:
     for d in MEDIA_DIRS:
         p = d / fname
-        if p.exists():
+        if p.is_file():
             return p
     return MEDIA_DIRS[0] / fname
 
@@ -156,7 +156,9 @@ def next_video(data: dict, rank: dict, rank_index: int):
         caption = f"🎬 Путь до сих пор · {cap}"
     return find_media(fname), caption
 
-def due_videos(data: dict, rank: dict, rank_index: int, max_at_once: int = 2) -> list:
+def due_videos(
+    data: dict, rank: dict, rank_index: int, max_at_once: int = 2, *, catch_up: bool = False
+) -> list:
     """PATCH-10: серии, которые положены к этому делу, включая пропущенные раньше.
     Дело 6 при непоказанной серии 1 → серии 1 и 2 подряд (не больше max_at_once за раз).
     Возвращает [(Path, caption, idx_до)], idx_до — куда откатить счётчик, если отправка не удалась."""
@@ -166,11 +168,13 @@ def due_videos(data: dict, rank: dict, rank_index: int, max_at_once: int = 2) ->
         return []
     every = rank.get("video_every", 2)
     deeds = data.get("rank_deeds", 0)
-    if deeds <= 0 or deeds % every != 0:
+    if deeds <= 0 or (not catch_up and deeds % every != 0):
         return []
     key = str(rank_index)
     shown = data["video_idx"].get(key, 0)
     if shown >= len(videos):
+        if catch_up or not rank.get("video_repeat", True):
+            return []
         fname, cap = random.choice(videos)
         return [(find_media(fname), f"🎬 Путь до сих пор · {cap}", None)]
     target = min(deeds // every, len(videos))
@@ -205,7 +209,7 @@ async def send_video(bot, chat_id: int, data: dict, path: Path, caption: str) ->
             return True
         except Exception as e:
             logger.error(f"[VIDEO] by file_id {path.name}: {e}")
-    if not path.exists():
+    if not path.is_file():
         logger.warning(f"[VIDEO] no file {path} and no file_id")
         return False
     try:
@@ -214,6 +218,7 @@ async def send_video(bot, chat_id: int, data: dict, path: Path, caption: str) ->
                                        supports_streaming=True, read_timeout=120, write_timeout=120)
         if msg and msg.video:
             data["video_file_ids"][path.name] = msg.video.file_id
+            data.setdefault("video_kinds", {})[path.name] = "video"
         return True
     except Exception as e:
         logger.error(f"[VIDEO] upload {path.name}: {e}")

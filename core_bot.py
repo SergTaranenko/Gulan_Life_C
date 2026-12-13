@@ -17,6 +17,7 @@ from io import BytesIO
 import pytz
 import aiohttp
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TelegramError
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
     filters, ContextTypes
@@ -27,6 +28,7 @@ import sower                        # PATCH-9: житница, семена, з�
 import shutil                       # PATCH-10
 import safe_store                   # PATCH-10: защита файлов прогресса
 import habits                       # PATCH-10: привычки, дневник, воскресенье, идеи
+import grain
 
 # ── Конфигурация ────────────────────────────────────────────────────────────
 BOT_TOKEN     = os.environ.get("BOT_TOKEN")
@@ -39,6 +41,7 @@ TIMEZONE      = pytz.timezone("Europe/Moscow")
 
 WAKEUP_HOUR    = 5
 WAKEUP_MINUTE  = 30
+URGENT_QUESTION = "У тебя есть в «Срочном» хотя бы 4 дела? (есть/нет)"
 DOPAMINE_HOURS = [9, 11, 13, 15, 17, 19]
 DOPAMINE_CMD_HOURS = [9, 13, 17]  # заповеди в этих пушах
 
@@ -52,24 +55,27 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # ── Клавиатура ──────────────────────────────────────────────────────────────
 def main_keyboard():
-    try:                                                     # PATCH-9: подпись шага из ранга
-        _step = get_rank_data(load_data()["rank_index"]).get("step_button", "🧱 Камень")
-    except Exception:
-        _step = "🧱 Камень"
-    try:                                                     # PATCH-11: третий ряд — по рангу
-        _r = get_rank_data(load_data()["rank_index"])
-        if _r.get("coin"):
-            _row3 = [_r["coin"].get("button", "🪙 Сеанс"), "🤒 Заболел"]
-        elif _r.get("seed_categories") or _r.get("field_bonus"):
-            _row3 = ["🌱 Семя", "🌾 Житница", "🤒 Заболел"]
-        else:
-            _row3 = ["🤒 Заболел"]
-    except Exception:
+    rank = get_rank_data(load_data()["rank_index"])
+    if rank.get("grain"):
+        return ReplyKeyboardMarkup([
+            [rank["step_button"], "⚒️ Сделано", "🤔 Пытался"],
+            ["❌ Неудача", "📊 Статус", "🎵 Гимн"],
+            ["🏺 Запасы", "🔑 Ключи", "🤒 Заболел"],
+            ["📥 Прогресс из HTML", "🎬 Видео", "📊 Баланс"],
+            ["🎖 Ранг", "🗺 Путь", "📋 Меню"],
+        ], resize_keyboard=True)
+    _step = rank.get("step_button", "🧱 Камень")
+    if rank.get("coin"):
+        _row3 = [rank["coin"].get("button", "🪙 Сеанс"), "🤒 Заболел"]
+    elif rank.get("seed_categories") or rank.get("field_bonus"):
         _row3 = ["🌱 Семя", "🌾 Житница", "🤒 Заболел"]
+    else:
+        _row3 = ["🤒 Заболел"]
     return ReplyKeyboardMarkup([
         [_step, "⚒️ Сделано", "🤔 Пытался"],           # PATCH-8 / PATCH-9
         ["❌ Неудача", "📊 Статус", "🎵 Гимн"],       # PATCH-8
@@ -77,7 +83,7 @@ def main_keyboard():
         ["🎖 Ранг", "🗺 Путь"],
         ["🧊 Шаман", "🎁 Награда"],
         ["📜 Расписание", "🔮 Мудрость"],
-        ["📊 Баланс", "💡 Идея", "🗂 Копилка"],          # PATCH-10: коллекция убрана, копилка идей
+        ["📊 Баланс"],
         ["📋 Меню"],
     ], resize_keyboard=True)
 
@@ -146,7 +152,7 @@ MILESTONES = {
     85:  "📜 Пятый ранг. 85 дел. Ты держишь то, что другие забывают.",
     102: "👑 Натуф пройден. 102 дела. Теперь — путь в другой мир.",
     114: "🏛 Первый ранг Неолита. 114 дел. Ты выжил на чужой земле.",
-    126: "🏗 Второй ранг. 126 дел. Чужой дом стал чуть своим.",
+    126: "🏗 126 дел на пути. Чужой дом стал чуть своим.",
     138: "🌾 Третий ранг. 138 дел. Ты создаёшь еду — это власть.",
     150: "🌟 Четвёртый ранг. 150 дел. Мастер обряда: община собирается у твоего огня.",
     162: "🔑 Пятый ранг Неолита. 162 дела. Ключи от житницы — твои.",
@@ -588,6 +594,16 @@ def is_holiday_mode() -> bool:
     start = parse_date(sched["start"])
     return start <= today < active_from
 
+def is_habit_vacation() -> bool:
+    return get_current_schedule_idx() == 9 and is_holiday_mode()
+
+
+def morning_plans_question(rank_index: int) -> str:
+    if rank_index >= grain.RANK_INDEX:
+        return URGENT_QUESTION
+    return "У тебя есть 4 дела на сегодня? (есть/нет)"
+
+
 def is_bot_active() -> bool:
     return today_msk() < BOT_END_DATE
 
@@ -597,6 +613,8 @@ def is_victory_day() -> bool:
 def effective_deeds_needed(data: dict) -> int:
     rank = get_rank_data(data["rank_index"])
     base = rank["deeds_needed"]
+    if rank.get("grain"):
+        return base
     carry = data.get("carry_deeds", 0)
     return max(1, base - carry)
 
@@ -672,11 +690,21 @@ def load_data() -> dict:
             saved[k] = default[k]
     if not saved.get("user_id"):
         saved["user_id"] = OWNER_ID
+    if initialize_grain_debt(saved):
+        save_data(saved)
     return saved
 
-def save_data(data: dict):
+
+def initialize_grain_debt(data: dict) -> bool:
+    if data["rank_index"] == grain.RANK_INDEX and not data.get("grain_debt_initialized"):
+        data["penalty_pool"] = grain.debt(data["rank_deeds"], get_rank_data(grain.RANK_INDEX))
+        data["grain_debt_initialized"] = True
+        return True
+    return False
+
+def save_data(data: dict) -> bool:
     # PATCH-10: запись через временный файл; прогресс «назад» (102 → 0) записать нельзя
-    safe_store.guarded_save(DATA_DIR / "path_data.json", data, guard_keys=("total_deeds", "rank_index"))
+    return safe_store.guarded_save(DATA_DIR / "path_data.json", data, guard_keys=("total_deeds", "rank_index"))
 
 def load_commandments() -> list:
     for fp in [DATA_DIR / "commandments.json", Path(__file__).parent / "commandments.json"]:
@@ -732,10 +760,14 @@ def rank_status_text(data: dict) -> str:
     else:
         bar = progress_bar(deeds, needed)
         _dg = rank.get("words", {}).get("deeds_gen", "")       # PATCH-11
-        lines.append(f"⚒️ [{bar}] {deeds}/{needed} {_dg}".rstrip())
+        displayed = min(deeds, needed) if rank.get("grain") else deeds
+        lines.append(f"⚒️ [{bar}] {displayed}/{needed} {_dg}".rstrip())
         lines.append(f"📊 Всего дел: {data['total_deeds']}/174")
         if deeds < needed:
-            lines.append(f"🎯 До следующего ранга: {needed - deeds} {_dg}".rstrip())
+            goal = "До нормы" if rank.get("grain") else "До следующего ранга"
+            lines.append(f"🎯 {goal}: {needed - deeds} {_dg}".rstrip())
+        elif rank.get("grain"):
+            lines.append(f"🌾 Норма закрыта · погашение долга: {deeds - needed}/{rank['grain']['reserve_deeds']} дел.")
         else:
             over = deeds - needed
             lines.append(f"🔥 Норма выполнена! Сверхдел сверх нормы: {over} — ждём даты перехода.")
@@ -756,6 +788,12 @@ def rank_status_text(data: dict) -> str:
         except Exception as e:
             logger.error(f"habits status: {e}")
 
+    if rank.get("grain"):
+        lines.append(f"🌾 Шаги: {grain.steps(data)}/150 · закрыто дел: {deeds}/{grain.deed_limit(rank)}")
+        lines.append(f"🌾 Зарубки текущего дела в Telegram: {data.get('stones_in_deed', 0)}/5")
+    if rank.get("grain") or data.get("grain_rewards"):
+        lines.append(grain.summary(data))
+
     hours = get_hunger_hours(data)
     mode = get_hunger_mode(data)
     if is_holiday_mode():
@@ -771,7 +809,7 @@ def rank_status_text(data: dict) -> str:
         lines.append(f"\n⏱️ Без дела: {hours:.1f} ч.")
         lines.append(get_rank_hunger_text(data, "riot"))
 
-    lines.append("\n/done · /status · /rank · /path")
+    lines.append("\n/step · /done · /status · /video" if rank.get("grain") else "\n/done · /status · /rank · /path")
     return "\n".join(lines)
 
 # ── Переход ранга (по дате) ───────────────────────────────────────────────────
@@ -815,6 +853,7 @@ async def check_date_transitions(bot, user_id: int, data: dict):
         if pending[-1]["rank_idx"] > data["rank_index"]:
             data["rank_index"] = pending[-1]["rank_idx"]
             data["rank_deeds"] = 0
+        initialize_grain_debt(data)
         save_data(data)
         await bot.send_message(
             chat_id=user_id,
@@ -834,27 +873,32 @@ async def check_date_transitions(bot, user_id: int, data: dict):
             old_idx = data["rank_index"]
 
             if new_idx > old_idx:
+                grain_rank = get_rank_data(old_idx).get("grain")
                 needed = effective_deeds_needed(data)
                 actual = data["rank_deeds"]
                 diff = actual - needed
+                carry = data.get("carry_deeds", 0) if grain_rank else 0
 
-                if diff >= 0:
+                if grain_rank:
+                    data["grain_final_deeds"] = actual
+                elif diff < 0:
+                    data["penalty_pool"] = data.get("penalty_pool", 0) + abs(diff)
+                else:
                     penalty = data.get("penalty_pool", 0)
                     if penalty > 0:
                         cover = min(diff, penalty)
                         diff -= cover
                         data["penalty_pool"] = penalty - cover
                     data["excess_pool"] = data.get("excess_pool", 0) + diff
-                else:
-                    data["penalty_pool"] = data.get("penalty_pool", 0) + abs(diff)
 
-                data["carry_deeds"] = data.get("excess_pool", 0)
+                data["carry_deeds"] = data.get("excess_pool", 0) + carry
                 data["excess_pool"] = 0
                 data["rank_index"] = new_idx
                 data["rank_deeds"] = 0
                 stones.on_rank_change(data)        # PATCH-8: счётчики камней ранга в ноль
                 sower.on_rank_change(data)         # PATCH-9: семена ранга в ноль
                 data["coins_spent_rank"] = 0       # PATCH-11
+                initialize_grain_debt(data)
                 save_data(data)
 
                 new_rank = get_rank_data(new_idx)
@@ -875,7 +919,12 @@ async def check_date_transitions(bot, user_id: int, data: dict):
                 penalty_pool = data.get("penalty_pool", 0)
                 new_needed = effective_deeds_needed(data)
 
-                if excess_pool > 0 and penalty_pool > 0:
+                if new_idx == grain.RANK_INDEX:
+                    msg += "\n\n🌾 Норма — 12 дел. Отмечай шаги кнопкой «Зарубка», целое дело — «Сделано»."
+                    msg += f"\n🔴 Остаток долга: {penalty_pool}."
+                elif grain_rank:
+                    msg += f"\n\n🌾 Закрыто в XI ранге: {actual}/30 · остаток долга: {penalty_pool}."
+                elif excess_pool > 0 and penalty_pool > 0:
                     msg += (f"\n\n⚡ Сверхдел в пуле: {excess_pool}"
                             f"\n🔴 Долг закрыт частично. Остаток долга: {penalty_pool}"
                             f"\n🎯 Следующий ранг: {new_needed} дел"
@@ -910,10 +959,23 @@ async def check_date_transitions(bot, user_id: int, data: dict):
 
 async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Главное меню — список всех команд"""
+    if get_rank_data(load_data()["rank_index"]).get("grain"):
+        await update.message.reply_text(
+            "📋 ДЕРЖАТЕЛЬ ЗЕРНА\n\n"
+            "🌾 /step — Зарубка (+4 ч) · ⚒️ /done — закрыть дело (+12 ч)\n"
+            f"{grain.IMPORT_HINT}\n"
+            "/status — ход ранга · /balance — остаток долга\n"
+            "/stash — запасы · /keys — ключи\n"
+            "/video — наличие серий · /video retry — дослать открытые · /video test — проверить видео\n"
+            "/habit · /habits — привычки · /sick — день восстановления\n"
+            "/rank · /path · /schedule — ранг и даты · /backup — сохранить прогресс",
+            reply_markup=main_keyboard(),
+        )
+        return
     msg = (
         "📋 МЕНЮ КОМАНД\n\n"
         "⚒️ /done — Выполнить дело (+картинка)\n"
-        "🤔 /tried — Пытался (+4ч сытости)\n"
+        "🤔 /tried — Пытался (+2 ч сытости)\n"
         "❌ /penalty — Неудача (-1 ч сытости)\n"
         "💥 /penalty20 — Катастрофа (-20 ч сытости)\n\n"
         "📊 /status — Твой статус\n"
@@ -925,7 +987,6 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🌱 /step — Борозда (+семя)  ·  /seed текст — семя в сумку  ·  /bag — сумка\n"   # PATCH-9
         "🌾 /granary — Житница  ·  /sick — Заболел\n\n"                                      # PATCH-9
         "🌱 /habit — вопрос о привычке сейчас  ·  /habits — план привычек\n"                    # PATCH-10
-        "💡 «идея …» или /idea — в копилку  ·  /ideas — копилка идей\n"                        # PATCH-10
         "🎬 /video — ролики ранга  ·  💾 /backup — копия файлов сейчас\n\n"                   # PATCH-10
         "🎁 /reward — Супернаграда\n"
         "💰 /paydebt — Погасить долг\n"
@@ -1049,6 +1110,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data["user_id"] = update.effective_user.id
     save_data(data)
     rank = get_rank_data(data["rank_index"])
+    if rank.get("grain"):
+        await cmd_menu(update, context)
+        return
     idx = data["rank_index"]
     era = "НАТУФИЙСКАЯ КУЛЬТУРА (~13 000 до н. э.)" if idx < 6 \
           else "РАННИЙ НЕОЛИТ ТУРЦИИ (~9 500 до н. э.)"
@@ -1064,7 +1128,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🗺 /path — весь путь\n"
         f"📜 /schedule — расписание\n"
         f"🔮 /wisdom — мудрость\n\n"
-        f"Текущий ранг: {needed} дел до повышения.\n"
+        f"До нормы ранга: {max(0, needed - data['rank_deeds'])} дел.\n"
         f"Переходы по расписанию. Лишние дела — в запас.",
         reply_markup=main_keyboard()
     )
@@ -1077,18 +1141,25 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     data = load_data()
     rank = get_rank_data(data["rank_index"])
+    grain_rank = rank.get("grain")
+    if grain_rank and data["rank_deeds"] >= grain.deed_limit(rank):
+        await update.message.reply_text("🌾 Все 30 дел ранга закрыты.", reply_markup=main_keyboard())
+        return
 
+    grain_line = grain.record_deed(data, rank) if grain_rank else None
     data["rank_deeds"] += 1
     data["total_deeds"] += 1
     data["week_deeds"] = data.get("week_deeds", 0) + 1
-    last = datetime.fromisoformat(data.get("last_deed_time", now_msk().isoformat()))
+    last = datetime.fromisoformat(data.get("last_deed_time") or now_msk().isoformat())
     if last.tzinfo is None:
         last = TIMEZONE.localize(last)
     data["last_deed_time"] = (last + timedelta(hours=12)).isoformat()   # PATCH-8: дело = +12ч
     data["hunger_notified"] = False
     stones.on_done(data)                       # PATCH-8: кладка закрыта
     granary_line = sower.on_done(data, rank)   # PATCH-9: поле → взнос в житницу
-    save_data(data)
+    if not save_data(data):
+        await update.message.reply_text("Не удалось сохранить дело. Проверь /status и повтори.")
+        return
 
     needed = effective_deeds_needed(data)
     deeds = data["rank_deeds"]
@@ -1104,7 +1175,13 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     product_name, product_img_prompt = random.choice(product_list) if product_list else (None, None)
 
     # Текст
-    if rank["deeds_needed"] > 0:
+    if grain_rank:
+        msg = (
+            f"⚒️ {phrase}\n\n"
+            f"🌾 Норма: {min(deeds, needed)}/{needed} · закрыто: {deeds}/{grain.deed_limit(rank)}\n"
+            f"{grain_line} · долг: {data['penalty_pool']}"
+        )
+    elif rank["deeds_needed"] > 0:
         remaining = max(0, needed - deeds)
         bar = progress_bar(deeds, needed)
         rare_mark = "🌟 " if is_rare else ""
@@ -1127,6 +1204,9 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg += "\n\n" + _w.get("holiday_done", "🎉 Праздничный режим — дело идёт в запас.")
 
     await update.message.reply_text(msg, reply_markup=main_keyboard())
+
+    if grain_rank:
+        await send_grain_videos(update, context)
 
     # Картинка GigaChat
     if product_img_prompt:
@@ -1154,7 +1234,7 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(granary_line, reply_markup=main_keyboard())
 
     # PATCH-9: сериал ранга — каждое N-е дело следующая серия по сюжету
-    _vids = sower.due_videos(data, rank, data["rank_index"])    # PATCH-10: с догоном пропущенной серии
+    _vids = [] if grain_rank else sower.due_videos(data, rank, data["rank_index"])
     for _path, _cap, _idx in _vids:
         ok = await sower.send_video(context.bot, update.effective_chat.id, data, _path, _cap)
         if not ok:
@@ -1172,6 +1252,7 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Вехи
     total = data["total_deeds"]
+    data = load_data()
     shown = data.get("milestones_shown", [])
     if total in MILESTONES and total not in shown:
         shown.append(total)
@@ -1187,6 +1268,15 @@ async def cmd_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     data = load_data()
     rank = get_rank_data(data["rank_index"])
+    grain_rank = rank.get("grain")
+    if grain_rank:
+        if grain.steps(data) >= grain.deed_limit(rank) * grain.STEPS_PER_DEED:
+            await update.message.reply_text("🌾 Все 150 шагов учтены. Закрытые дела смотри в /status.")
+            return
+        if data.get("stones_in_deed", 0) >= grain.STEPS_PER_DEED:
+            await update.message.reply_text("🌾 Пять зарубок готовы. Нажми «⚒️ Сделано» для этого дела.")
+            return
+        grain.record_step(data)
     last = datetime.fromisoformat(data.get("last_deed_time") or now_msk().isoformat())
     if last.tzinfo is None:
         last = TIMEZONE.localize(last)
@@ -1195,12 +1285,18 @@ async def cmd_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         data["last_deed_time"] = (max(last, now_msk()) + timedelta(hours=4)).isoformat()   # PATCH-8: камень = +4ч
     data["hunger_notified"] = False
-    msg = stones.add_stone(data, rank, now_msk().hour, data["rank_deeds"], effective_deeds_needed(data))
+    needed = effective_deeds_needed(data)
+    deeds = min(data["rank_deeds"], needed) if grain_rank else data["rank_deeds"]
+    msg = stones.add_stone(data, rank, now_msk().hour, deeds, needed)
+    if grain_rank:
+        msg += f"\n\n🌾 +4 ч сытости · +1 право открыть запас"
     _coin = rank.get("coin")                                   # PATCH-11: обряд = монетка
     if _coin:
         data["coins"] = int(data.get("coins", 0)) + 1
         msg += "\n\n" + _coin["earn_line"].format(coins=data["coins"])
-    save_data(data)
+    if not save_data(data):
+        await update.message.reply_text("Не удалось сохранить шаг. Проверь /status и повтори.")
+        return
     sp = sower.seed_prompt(rank)                                   # PATCH-9: борозда = монетка + семя
     if sp:
         msg += "\n\n" + sp
@@ -1302,9 +1398,8 @@ async def cmd_sick(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_tried(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Попытка — сбрасывает голод (+4ч сытости)"""
+    """Попытка даёт +2 часа сытости."""
     data = load_data()
-    # Сдвигаем last_deed_time вперёд на 4 часа = +4ч сытости
     if data.get("last_deed_time"):
         last = datetime.fromisoformat(data["last_deed_time"])
         if last.tzinfo is None:
@@ -1315,10 +1410,10 @@ async def cmd_tried(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data["hunger_notified"] = False
     save_data(data)
     phrases = [
-        "Попытка — не провал. Огонь сохранён. +4ч",
-        "Ты старался. Это засчитано в кости. +4ч",
-        "Иногда попытка — это всё, что есть. Принято. +4ч",
-        "Работа была. Результата нет. Продолжай. +4ч"
+        "Попытка — не провал. Огонь сохранён. +2ч",
+        "Ты старался. Это засчитано в кости. +2ч",
+        "Иногда попытка — это всё, что есть. Принято. +2ч",
+        "Работа была. Результата нет. Продолжай. +2ч"
     ]
     await update.message.reply_text(random.choice(phrases), reply_markup=main_keyboard())
 
@@ -1394,20 +1489,29 @@ async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     lines = ["📊 БАЛАНС ДЕЛ\n"]
     lines.append(f"🎖 Ранг: «{rank['name']}»")
-    lines.append(f"⚒️ Прогресс: {deeds}/{needed}")
+    if rank.get("grain"):
+        lines.append(f"⚒️ Норма: {min(deeds, needed)}/{needed} · закрыто {deeds}/{grain.deed_limit(rank)}")
+    else:
+        lines.append(f"⚒️ Прогресс: {deeds}/{needed}")
     lines.append(f"📈 Всего дел: {data['total_deeds']}/174")
     if carry > 0:
         lines.append(f"📦 Кэрриовер: {carry} (уменьшает следующий ранг)")
     if excess > 0:
         lines.append(f"⚡ Сверхдел: {excess} — можно потратить на /reward")
     if penalty > 0:
-        lines.append(f"🔴 Долг: {penalty} дел — закрыть через /paydebt")
+        if rank.get("grain"):
+            lines.append(
+                f"🔴 Остаток долга: {penalty} · в XI ранге долг уменьшают "
+                f"до {rank['grain']['reserve_deeds']} дел после нормы."
+            )
+        else:
+            lines.append(f"🔴 Долг: {penalty} дел — закрыть через /paydebt")
     if rewards > 0:
         lines.append(f"🎁 Супернаград получено: {rewards}")
 
     lines.append("\nКоманды:")
     lines.append("/reward — супернаграда (1 сверхдело)")
-    if penalty > 0:
+    if penalty > 0 and not rank.get("grain"):
         lines.append("/paydebt — погасить долг")
     if excess > 0 and idx < 11:
         lines.append("/carry — перенести в следующий ранг")
@@ -1423,6 +1527,12 @@ async def cmd_paydebt(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if penalty <= 0:
         await update.message.reply_text("✅ Долгов нет.", reply_markup=main_keyboard())
+        return
+    if get_rank_data(data["rank_index"]).get("grain"):
+        await update.message.reply_text(
+            f"🔴 Долг: {penalty}. Каждое закрытое дело после нормы погашает единицу долга.",
+            reply_markup=main_keyboard(),
+        )
         return
     if excess <= 0:
         await update.message.reply_text(
@@ -1582,8 +1692,12 @@ async def cmd_rank(update: Update, context: ContextTypes.DEFAULT_TYPE):
     deeds = data["rank_deeds"]
     needed = effective_deeds_needed(data)
     carry = data.get("carry_deeds", 0)
-    bar = f"[{progress_bar(deeds, needed)}] {deeds}/{needed}" if rank["deeds_needed"] > 0 else "👑 Вершина"
-    carry_info = f"\n⚡ Кэрриовер из прошлого ранга: -{carry}" if carry > 0 else ""
+    if rank.get("grain"):
+        bar = f"Норма: {min(deeds, needed)}/{needed} · закрыто дел: {deeds}/{grain.deed_limit(rank)}"
+        carry_info = ""
+    else:
+        bar = f"[{progress_bar(deeds, needed)}] {deeds}/{needed}" if rank["deeds_needed"] > 0 else "👑 Вершина"
+        carry_info = f"\n⚡ Кэрриовер из прошлого ранга: -{carry}" if carry > 0 else ""
 
     sched = RANK_SCHEDULE[idx]
     start = parse_date(sched["start"])
@@ -1611,7 +1725,7 @@ async def cmd_path(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines.append(f"✅ {i+1}. {r['name']}{date_info}")
         elif i == current_idx:
             d = data["rank_deeds"]
-            n = effective_deeds_needed(data)
+            n = grain.deed_limit(r) if r.get("grain") else effective_deeds_needed(data)
             lines.append(f"▶️ {i+1}. {r['name']} [{d}/{n}]{date_info} ← ТЫ ЗДЕСЬ")
         else:
             lines.append(f"⬜ {i+1}. {r['name']}{date_info}")
@@ -1658,15 +1772,6 @@ async def main_timer(context: ContextTypes.DEFAULT_TYPE):
     if _restored:
         await context.bot.send_message(chat_id=user_id, text=_restored)
         data = load_data()
-    try:                                                # PATCH-11: разово обнулить копилку идей
-        _hs = habits.load()
-        if not _hs.get("ideas_reset_20261104"):
-            _hs["ideas_archive"] = _hs.get("ideas_archive", []) + _hs.get("ideas", [])
-            _hs["ideas"] = []
-            _hs["ideas_reset_20261104"] = True
-            habits.save(_hs)
-    except Exception as e:
-        logger.error(f"ideas reset: {e}")
     await habits_tick(context.bot, user_id, now)
     data = load_data()                                  # PATCH-10: свежая копия после тика (копия в Telegram пишет дату)
 
@@ -1717,46 +1822,33 @@ async def main_timer(context: ContextTypes.DEFAULT_TYPE):
 
     # 05:30 — Утро
     if h == WAKEUP_HOUR and m == WAKEUP_MINUTE and not data.get("morning_done"):
-        commandments = load_commandments()
-        if holiday:                                     # PATCH-11: одно спокойное сообщение, в нём же дневник
-            hst = habits.load()
-            hst["waiting_sunday"] = False
-            habits.pause_for_holiday(hst, today_msk())  # день праздника не в счёт привычки
-            q = habits.teeth_question(hst, today_msk()) # в отпуске — только про зубы
-            habits.save(hst)
-            data["morning_done"] = True
-            save_data(data)
-            _hm = rank.get("holiday_morning", "🌅 Праздник, {rank_name}. Отдыхай — сегодня бот молчит.")
-            await send_out(context.bot, user_id,
-                           [{"text": _hm.format(rank_name=rank["name"]) + "\n\n" + q["text"], "buttons": q["buttons"]}])
-        elif commandments:
-            short_list = "\n".join([f"{c['id']}. {c['short']}" for c in commandments])
-            if holiday:
-                morning = f"🌅 Рассвет. Праздник, {rank['name']}. Отдыхай — но заповеди помни:\n\n{short_list}"
-            else:
-                morning = (
-                    f"📜 ЗАПОВЕДИ ДНЯ:\n{short_list}\n\n"
-                    f"🌅 Рассвет. {rank['name']}.\n"
-                    f"У тебя есть 4 дела на сегодня? (есть/нет)"
-                )
-        else:
-            morning = f"🌅 Рассвет. {rank['name']}. Четыре дела написал? (есть/нет)"
-
-    if h == WAKEUP_HOUR and m == WAKEUP_MINUTE and not data.get("morning_done") and not holiday:   # PATCH-11
-        await context.bot.send_message(chat_id=user_id, text=morning)
+        hst = load_habits_for_question()
+        hst["waiting_sunday"] = False
         data["morning_done"] = True
-        if not holiday:
-            data["waiting_for_plans"] = True
+        data["waiting_for_plans"] = not holiday
         save_data(data)
-        hst = habits.load()                                      # PATCH-10
-        hst["waiting_sunday"] = False                           # воскресный ответ — до утра
-        hst["teeth_for"] = None                                 # PATCH-11: отпуск кончился — вопрос про зубы снят
-        if holiday:                                             # в праздник/отпуск дел не спрашиваем — сразу дневник
-            out = habits.morning_start(hst, today_msk())
+        if holiday:
+            if is_habit_vacation():
+                habits.pause_for_holiday(hst, today_msk())
+                questions = [habits.teeth_question(hst, today_msk())]
+            else:
+                questions = habits.ask_next(hst, today_msk())
             habits.save(hst)
-            await send_out(context.bot, user_id, out)
+            holiday_text = rank.get("holiday_morning", "🌅 Праздник, {rank_name}. Отдыхай.").format(rank_name=rank["name"])
+            if questions:
+                questions[0]["text"] = holiday_text + "\n\n" + questions[0]["text"]
+            else:
+                questions = [{"text": holiday_text, "buttons": None}]
+            await send_out(context.bot, user_id, questions)
         else:
             habits.save(hst)
+            commandments = load_commandments()
+            morning = ""
+            if commandments:
+                short_list = "\n".join(f"{c['id']}. {c['short']}" for c in commandments)
+                morning = f"📜 ЗАПОВЕДИ ДНЯ:\n{short_list}\n\n"
+            morning += f"🌅 Рассвет. {rank['name']}.\n{morning_plans_question(data['rank_index'])}"
+            await context.bot.send_message(chat_id=user_id, text=morning)
 
     # 04:00 Пн–Пт — Супергерой
     if h == 4 and m == 0 and wd < 5 and not holiday:
@@ -1813,12 +1905,15 @@ async def main_timer(context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_message(chat_id=user_id, text=sc_text)
 
     # PATCH-8 ── 23:00 — строка камней ранга (утро/день/вечер)
-    if h == 23 and m == 0 and not data.get("stones_line_sent") and not holiday:   # PATCH-11
+    if h == 23 and m == 0 and not data.get("stones_line_sent") and not holiday:
         data["stones_line_sent"] = True
         save_data(data)
         await context.bot.send_message(
             chat_id=user_id,
-            text=stones.evening_line(data, rank, data["rank_deeds"], effective_deeds_needed(data))
+            text=stones.evening_line(
+                data, rank, min(data["rank_deeds"], effective_deeds_needed(data)) if rank.get("grain") else data["rank_deeds"],
+                effective_deeds_needed(data),
+            )
         )
 
     # 21:00 — Вечерний чек
@@ -1910,6 +2005,9 @@ async def main_timer(context: ContextTypes.DEFAULT_TYPE):
         data["weekly_report_sent"] = True
         data["holiday_week"] = False                    # PATCH-11
         week_deeds = data.get("week_deeds", 0)
+        data["week_deeds"] = 0
+        data["week_start"] = today_str()
+        save_data(data)
         report_text = await generate_weekly_report_text(
             rank["name"], week_deeds, data["total_deeds"], era
         )
@@ -1939,10 +2037,6 @@ async def main_timer(context: ContextTypes.DEFAULT_TYPE):
                         caption=f"🏆 {week_deeds} дел за неделю."
                     )
 
-        data["week_deeds"] = 0
-        data["week_start"] = today_str()
-        save_data(data)
-
     # Дофамин-пуши в фиксированные часы
     if m == 55 and h in DOPAMINE_HOURS and not holiday:   # PATCH-11
         if data.get("last_dopamine_hour") != h:
@@ -1970,7 +2064,8 @@ async def main_timer(context: ContextTypes.DEFAULT_TYPE):
             await context.bot.send_message(chat_id=user_id, text=msg, reply_markup=keyboard)
 
     # Голод / бунт
-    if not holiday and not sower.is_sick(data, today_str()):     # PATCH-9: в больничный молчим
+    data = load_data()
+    if not holiday and not sower.is_sick(data, today_str()):
         mode = get_hunger_mode(data)
         if mode == "riot" and m in [0, 30]:
             hours = get_hunger_hours(data)
@@ -2039,29 +2134,49 @@ async def send_out(bot, chat_id, items):
         await bot.send_message(chat_id=chat_id, text=it["text"], reply_markup=markup)
 
 
-def habits_text(text: str, text_lower: str):
-    """Текст для привычек и копилки. None — если текст не про них (тогда обычная обработка)."""
+def load_habits_for_question() -> dict:
     hst = habits.load()
-    now = now_msk()
-    out = None
-    if text == "💡 Идея":
-        out = habits.idea_start(hst)
-    elif text == "🗂 Копилка" or text_lower in ("копилка", "идеи", "копилка идей"):
-        return [{"text": p, "buttons": None} for p in habits.ideas_pages(hst)]
-    elif text_lower.startswith("идея"):
-        rest = text[4:].lstrip(" :—-")
-        out = habits.idea_add(hst, rest, now) if rest else habits.idea_start(hst)
-    elif hst.get("waiting_idea"):
-        out = habits.idea_add(hst, text, now)
-    else:
-        out = habits.teeth_text(hst, text) if is_holiday_mode() else None   # PATCH-11: «да/нет» про зубы в отпуске
-        v = None if out is not None else habits.text_as_answer(hst, text)
-        if out is not None:
-            pass
-        elif v:
-            out = habits.answer(hst, v, hst.get("asking_for"), now.date())
-        else:
-            out = habits.morning_text(hst, text, now.date(), ask=not is_holiday_mode())   # PATCH-11
+    if is_habit_vacation():
+        return hst
+    old_prompt = hst.get("teeth_for")
+    changed = old_prompt is not None
+    hst["teeth_for"] = None
+    last_for = hst.get("last_for")
+    habit = habits.current(hst)
+    if last_for and habit:
+        last = date.fromisoformat(last_for)
+        yesterday = (last - timedelta(days=1)).isoformat()
+        had_old_question = old_prompt == yesterday or yesterday in hst.get("holiday_teeth", {})
+        if had_old_question:
+            for period in RANK_SCHEDULE[grain.RANK_INDEX:]:
+                start = date.fromisoformat(period["start"])
+                active = date.fromisoformat(period["active_from"])
+                if start <= last < active:
+                    real_dates = [
+                        rec["for"] for rec in hst["log"]
+                        if rec["habit"] == habit["key"] and len(rec["for"]) == 10
+                        and start.isoformat() <= rec["for"] <= last_for
+                    ]
+                    corrected = max(real_dates, default=(start - timedelta(days=1)).isoformat())
+                    if corrected != last_for:
+                        hst["last_for"] = corrected
+                        changed = True
+                    break
+    if changed:
+        habits.save(hst)
+    return hst
+
+
+def habits_text(text: str, allow_diary: bool = True):
+    hst = load_habits_for_question()
+    today = today_msk()
+    out = habits.teeth_text(hst, text) if is_habit_vacation() else None
+    if out is None:
+        value = habits.text_as_answer(hst, text)
+        if value is not None:
+            out = habits.answer(hst, value, hst["asking_for"], today)
+        elif allow_diary:
+            out = habits.morning_text(hst, text, today, ask=not is_habit_vacation())
             if out is None:
                 out = habits.sunday_text(hst, text)
     if out is not None:
@@ -2084,9 +2199,11 @@ async def habits_tick(bot, user_id, now):
             data = load_data()
             last = data.get("tg_backup_date")
             if not last or (today - date.fromisoformat(last)).days >= TG_BACKUP_EVERY_DAYS:
-                await send_backup(bot, user_id, silent=True)
-                data["tg_backup_date"] = today.isoformat()
-                save_data(data)
+                sent = await send_backup(bot, user_id, silent=True)
+                if len(sent) == 2:
+                    data = load_data()
+                    data["tg_backup_date"] = today.isoformat()
+                    save_data(data)
         if now.hour == 12 and now.minute == 0:
             free = safe_store.disk_free_mb(DATA_DIR)
             if 0 <= free < 100:
@@ -2101,14 +2218,21 @@ async def habits_tick(bot, user_id, now):
             logger.error(f"event send: {e}")
 
 
-async def send_backup(bot, chat_id, silent=True):
+async def send_backup(bot, chat_id, silent=True) -> list[str]:
     stamp = today_msk()
+    sent = []
     for name, raw in safe_store.bundle([DATA_DIR / "path_data.json", habits.HABITS_FILE]):
         bio = BytesIO(raw)
         fname = f"{Path(name).stem}_{stamp.isoformat()}.json"
-        await bot.send_document(
-            chat_id=chat_id, document=bio, filename=fname, disable_notification=silent,
-            caption=f"💾 Копия на {stamp.strftime('%d.%m')}. Если прогресс пропадёт — перешли этот файл боту.")
+        try:
+            await bot.send_document(
+                chat_id=chat_id, document=bio, filename=fname, disable_notification=silent,
+                caption=f"💾 Копия на {stamp.strftime('%d.%m')}. Если прогресс пропадёт — перешли этот файл боту.")
+        except TelegramError as exc:
+            logger.warning("Backup delivery failed for %s: %s", name, type(exc).__name__)
+        else:
+            sent.append(name)
+    return sent
 
 
 NIGHT_CARD_FILES = [Path("/app/media/night_card.jpg"), Path("/app/data/media/night_card.jpg")]
@@ -2192,9 +2316,12 @@ async def handle_teeth_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):  
     parsed = habits.parse_teeth_callback(query.data)
     if not parsed:
         return
-    hst = habits.load()
-    out = habits.teeth_answer(hst, parsed[0], parsed[1])
-    habits.save(hst)
+    hst = load_habits_for_question()
+    if is_habit_vacation():
+        out = habits.teeth_answer(hst, parsed[0], parsed[1])
+        habits.save(hst)
+    else:
+        out = [{"text": "Отпускной вопрос закрыт. /habit — вопрос о текущей привычке."}]
     try:
         await query.edit_message_reply_markup(reply_markup=None)
     except Exception:
@@ -2204,7 +2331,7 @@ async def handle_teeth_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):  
 
 async def cmd_habit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/habit — задать вопрос о привычке сейчас; /habit N — выставить счёт (разово, при запуске)."""
-    hst = habits.load()
+    hst = load_habits_for_question()
     today = today_msk()
     if context.args and context.args[0].isdigit():
         msg = habits.set_count(hst, int(context.args[0]), today)
@@ -2222,29 +2349,151 @@ async def cmd_habits(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(habits.plan_text(habits.load(), today_msk()), reply_markup=main_keyboard())
 
 
-async def cmd_idea(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    hst = habits.load()
-    text = " ".join(context.args or [])
-    out = habits.idea_add(hst, text, now_msk()) if text else habits.idea_start(hst)
-    habits.save(hst)
-    await send_out(context.bot, update.effective_chat.id, out)
-
-
-async def cmd_ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    for p in habits.ideas_pages(habits.load()):
-        await update.message.reply_text(p, reply_markup=main_keyboard())
+async def cmd_idea_archive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Новые идеи — в «Бортовой журнал». Старые записи сохранились в habits_data из /backup."
+    )
 
 
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await send_backup(context.bot, update.effective_chat.id, silent=False)
+    try:
+        sent = await send_backup(context.bot, update.effective_chat.id, silent=False)
+    except OSError as exc:
+        logger.warning("Backup read failed: %s", type(exc).__name__)
+        sent = []
+    missing = [name for name in ("path_data.json", "habits_data.json") if name not in sent]
+    if missing:
+        await update.message.reply_text(f"⚠️ Не удалось отправить копии: {', '.join(missing)}.")
+
+
+async def cmd_stash(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID or update.effective_chat.type != "private":
+        return
+    data = load_data()
+    await update.message.reply_text(grain.stash_text(data), reply_markup=main_keyboard())
+
+
+async def cmd_keys(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID or update.effective_chat.type != "private":
+        return
+    rooms = get_rank_data(grain.RANK_INDEX)["grain"]["rooms"]
+    await update.message.reply_text(grain.keys_text(load_data(), rooms), reply_markup=main_keyboard())
+
+
+async def cmd_open_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"Отмечай открытия запасов в HTML. {grain.IMPORT_HINT}")
+
+
+async def import_grain_progress(update: Update, context: ContextTypes.DEFAULT_TYPE, raw: bytes):
+    msg = update.message
+    data = load_data()
+    if data["rank_index"] != grain.RANK_INDEX or get_current_schedule_idx() != grain.RANK_INDEX:
+        await msg.reply_text("Выгрузку можно загрузить во время XI ранга, до перехода в «Созидателя места».")
+        return
+
+    rank = get_rank_data(grain.RANK_INDEX)
+    try:
+        snapshot = grain.parse_snapshot(raw, rank)
+    except ValueError as exc:
+        await msg.reply_text(str(exc))
+        return
+
+    old = data.get("grain_progress", {})
+    if old and snapshot["saved"] <= old["saved"]:
+        await msg.reply_text("Этот JSON уже загружен или сохранён раньше последней выгрузки. Для серий — /video retry.")
+        return
+
+    old_steps = grain.steps(data)
+    try:
+        completed = grain.merge_snapshot(data, snapshot)
+    except ValueError as exc:
+        await msg.reply_text(str(exc))
+        return
+    delta = completed - data["rank_deeds"]
+    old_total = data["total_deeds"]
+    data["total_deeds"] = max(0, old_total + delta)
+    data["rank_deeds"] = completed
+    data["week_deeds"] = max(0, data.get("week_deeds", 0) + delta)
+    data["penalty_pool"] = grain.debt(completed, rank)
+    added_deeds = max(0, delta)
+    added_steps = max(0, grain.steps(data) - old_steps - grain.STEPS_PER_DEED * added_deeds)
+    hours = 12 * added_deeds + 4 * added_steps
+    if hours:
+        last = datetime.fromisoformat(data.get("last_deed_time") or now_msk().isoformat())
+        if last.tzinfo is None:
+            last = TIMEZONE.localize(last)
+        data["last_deed_time"] = (last + timedelta(hours=hours)).isoformat()
+        data["hunger_notified"] = False
+
+    shown = data.get("milestones_shown", [])
+    milestones = [n for n in MILESTONES if old_total < n <= data["total_deeds"] and n not in shown]
+    data["milestones_shown"] = shown + milestones
+
+    # При снятии отметки только этот импорт вправе уменьшить общий счёт на разницу XI ранга.
+    guard_keys = ("rank_index",) if delta < 0 else ("total_deeds", "rank_index")
+    if not safe_store.guarded_save(DATA_DIR / "path_data.json", data, guard_keys=guard_keys):
+        await msg.reply_text("Выгрузка не сохранилась. Проверь /status и пришли файл ещё раз.")
+        return
+
+    await msg.reply_text(
+        f"🌾 Загружено из HTML: {snapshot['steps']} шагов · {snapshot['completed']} дел.\n"
+        f"В боте: {grain.steps(data)}/150 шагов · {completed}/30 дел.\n"
+        f"Норма: {min(completed, rank['deeds_needed'])}/{rank['deeds_needed']} · долг: {data['penalty_pool']}.\n"
+        f"{grain.summary(data)}",
+        reply_markup=main_keyboard(),
+    )
+    await send_grain_videos(update, context)
+    for milestone in milestones:
+        await msg.reply_text(MILESTONES[milestone])
+
+
+async def send_grain_videos(update: Update, context: ContextTypes.DEFAULT_TYPE, retry=False):
+    data = load_data()
+    rank_index = grain.RANK_INDEX
+    rank = get_rank_data(rank_index)
+    completed = data["rank_deeds"] if data["rank_index"] == rank_index else data.get("grain_final_deeds", 0)
+    sower.ensure_keys(data)
+    series = sower.due_videos(
+        {**data, "rank_deeds": completed, "video_idx": data["video_idx"].copy()},
+        rank, rank_index, max_at_once=len(rank["videos"]), catch_up=True,
+    )
+    if retry and not series:
+        await update.message.reply_text("🎬 Нет открытых серий XI ранга, ожидающих отправки.")
+    for path, caption, index in series:
+        if not await sower.send_video(context.bot, update.effective_chat.id, data, path, caption):
+            await update.message.reply_text(
+                f"🎬 Серия {path.name} не отправилась. Проверь /video и повтори через /video retry."
+            )
+            return
+        latest = load_data()
+        sower.ensure_keys(latest)
+        rank_key = str(rank_index)
+        latest["video_idx"][rank_key] = index + 1
+        if path.name in data["video_file_ids"]:
+            latest["video_file_ids"][path.name] = data["video_file_ids"][path.name]
+            latest.setdefault("video_kinds", {})[path.name] = data.get("video_kinds", {}).get(path.name, "video")
+        if not save_data(latest):
+            await update.message.reply_text("⚠️ Ролик отправлен, но статус серии не сохранился.")
+            return
 
 
 async def cmd_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Какие ролики нужны рангу и какие бот уже знает."""
     data = load_data()
+    action = (context.args or [""])[0].lower()
+    if action in ("retry", "test"):
+        if update.effective_user.id != OWNER_ID or update.effective_chat.type != "private":
+            return
+        if action == "retry":
+            await send_grain_videos(update, context, retry=True)
+        else:
+            path = sower.find_media(get_rank_data(grain.RANK_INDEX)["videos"][0][0])
+            if not await sower.send_video(context.bot, update.effective_chat.id, data, path, "🎬 Проверка видео XI ранга"):
+                await update.message.reply_text(f"🎬 {path.name} не отправился. Проверь /video и журнал BotHost.")
+        return
     sower.ensure_keys(data)
     lines = []
-    for idx in range(data["rank_index"], 12):
+    for idx in range(min(data["rank_index"], grain.RANK_INDEX), 12):
         r = get_rank_data(idx)
         if not r.get("videos"):
             continue
@@ -2252,10 +2501,10 @@ async def cmd_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for fname, cap in r["videos"]:
             p = sower.find_media(fname)
             size = f" ({p.stat().st_size / 1048576:.0f} МБ)" if p.exists() else ""
-            if p.exists() and p.stat().st_size > 50 * 1048576:
-                mark = "⚠️"
-            elif fname in data["video_file_ids"]:
+            if fname in data["video_file_ids"]:
                 mark = "✅"
+            elif p.exists() and p.stat().st_size > 50 * 1048576:
+                mark = "⚠️"
             elif p.exists():
                 mark = "📁"
             else:
@@ -2264,8 +2513,9 @@ async def cmd_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("")
     if not lines:
         lines = ["🎬 В оставшихся рангах роликов не задано."]
-    lines.append("✅ уже отправлялся · 📁 лежит в media, ждёт своего дела · ⚠️ больше 50 МБ — Telegram не примет · ❌ файла нет.\n"
-                 "Ролики лежат в папке media/ на GitHub, имя файла — ровно как в списке.")
+    lines.append("✅ есть сохранённый Telegram ID · 📁 файл найден · ⚠️ файл больше 50 МБ · ❌ файла нет.\n"
+                 "Храни ролики в media/ репозитория или /app/data/media на BotHost. "
+                 "Для пропущенной серии XI ранга — /video retry.")
     await update.message.reply_text("\n".join(lines), reply_markup=main_keyboard())
 
 
@@ -2313,6 +2563,15 @@ async def handle_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if doc and (doc.file_name or "").lower().endswith(".json"):
         f = await doc.get_file()
         raw = bytes(await f.download_as_bytearray())
+        try:
+            payload = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeError, ValueError):
+            payload = None
+        is_grain_export = isinstance(payload, dict) and payload.get("plan") == grain.PLAN
+        if is_grain_export or doc.file_name.lower().startswith("derzhatel-zerna-"):
+            if update.effective_chat.type == "private":
+                await import_grain_progress(update, context, raw)
+            return
         allowed = {"path_data.json": DATA_DIR / "path_data.json", "habits_data.json": habits.HABITS_FILE}
         try:
             target, d = safe_store.parse_restore(doc.file_name, raw, allowed)
@@ -2342,8 +2601,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_data(data)
 
     # Обработка кнопок клавиатуры
-    if text in ("🧱 Камень", "🌱 Борозда", "🔥 Обряд"):       # PATCH-8 / PATCH-9 / PATCH-11
+    if (text in ("🧱 Камень", "🌱 Борозда", "🔥 Обряд", "🌾 Шаг", "🌾 Зарубка")
+            or text_lower in ("зарубка", "шаг", "шаг сделан")):
         await cmd_step(update, context)
+        return
+    elif text in ("💡 Идея", "🗂 Копилка") or text_lower in ("копилка", "идеи", "копилка идей"):
+        await cmd_idea_archive(update, context)
+        return
+    elif text == "📥 Прогресс из HTML":
+        await update.message.reply_text(grain.IMPORT_HINT, reply_markup=main_keyboard())
+        return
+    elif text == "🎬 Видео":
+        context.args = []
+        await cmd_video(update, context)
+        return
+    elif text == "🏺 Запасы":
+        await cmd_stash(update, context)
+        return
+    elif text == "🔑 Ключи":
+        await cmd_keys(update, context)
         return
     elif text == "🪙 Сеанс":                      # PATCH-11
         await cmd_session(update, context)
@@ -2362,7 +2638,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif text == "🎵 Гимн":                      # PATCH-8
         await cmd_hymn(update, context)
         return
-    elif text == "⚒️ Сделано":
+    elif text == "⚒️ Сделано" or text_lower in ("сделано", "сделал дело", "дело сделано"):
         await cmd_done(update, context)
         return
     elif text == "🤔 Пытался":
@@ -2406,17 +2682,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, reply_markup=main_keyboard())
         return
 
-    # PATCH-10: копилка идей, утренний дневник, ответ о привычке текстом, воскресный ответ
-    if (not data.get("waiting_for_plans") or text in ("💡 Идея", "🗂 Копилка")
-            or text_lower.startswith("идея")):
-        out = habits_text(text, text_lower)
-        if out is not None:
-            await send_out(context.bot, update.effective_chat.id, out)
-            return
+    # Ответ на явно заданный вопрос о привычке имеет приоритет над вопросом о планах.
+    out = habits_text(text, allow_diary=not data.get("waiting_for_plans"))
+    if out is not None:
+        await send_out(context.bot, update.effective_chat.id, out)
+        return
 
-    # Утренний вопрос про 4 дела
     if data.get("waiting_for_plans"):
-        if any(w in text_lower for w in ["есть", "да", "yes", "готово"]):
+        answer = text_lower.split(maxsplit=1)[0].strip(".,!?") if text_lower else ""
+        if answer in ("есть", "да", "yes", "готово"):
             data["waiting_for_plans"] = False
             data["superhero_morning_flag"] = True
             save_data(data)
@@ -2441,15 +2715,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             else:
                 await update.message.reply_text("🌅 Рассвет. Начинай.", reply_markup=main_keyboard())
-        elif any(w in text_lower for w in ["нет", "no", "не", "нету"]):
+        elif answer in ("нет", "no", "не", "нету"):
             data["waiting_for_plans"] = False
             save_data(data)
             await update.message.reply_text(
-                "📝 Запиши 4 дела прямо сейчас. Без списка — без движения.",
+                "📝 Добавь хотя бы 4 дела в «Срочное»." if data["rank_index"] >= grain.RANK_INDEX
+                else "📝 Запиши 4 дела прямо сейчас.",
                 reply_markup=main_keyboard()
             )
         else:
-            await update.message.reply_text("Есть 4 дела? (есть/нет)")
+            await update.message.reply_text(morning_plans_question(data["rank_index"]))
             return
         hst = habits.load()                                     # PATCH-10: дальше — дневник и привычка
         out = habits.morning_start(hst, today_msk())
@@ -2469,7 +2744,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if "сеанс" in text_lower or "монетк" in text_lower:                       # PATCH-11
         await cmd_session(update, context)
-    elif any(w in text_lower for w in ["камень", "шаг", "step", "борозд", "обряд"]):     # PATCH-8 / PATCH-9 / PATCH-11
+    elif any(w in text_lower for w in ["камень", "шаг", "step", "борозд", "обряд", "зарубк"]):     # PATCH-8 / PATCH-9 / PATCH-11
         await cmd_step(update, context)
     elif any(w in text_lower for w in ["заболел", "болею", "больничн"]):     # PATCH-9
         await cmd_sick(update, context)
@@ -2529,15 +2804,17 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_teeth_cb, pattern=r"^tth\|"))          # PATCH-11
     app.add_handler(CommandHandler("habit",   cmd_habit))                               # PATCH-10
     app.add_handler(CommandHandler("habits",  cmd_habits))                              # PATCH-10
-    app.add_handler(CommandHandler("idea",    cmd_idea))                                # PATCH-10
-    app.add_handler(CommandHandler("ideas",   cmd_ideas))                               # PATCH-10
+    app.add_handler(CommandHandler(["idea", "ideas"], cmd_idea_archive))
     app.add_handler(CommandHandler("backup",  cmd_backup))                              # PATCH-10
     app.add_handler(CommandHandler("video",   cmd_video))                               # PATCH-10
+    app.add_handler(CommandHandler("stash", cmd_stash))
+    app.add_handler(CommandHandler("keys", cmd_keys))
+    app.add_handler(CommandHandler("open", cmd_open_stock))
     app.add_handler(MessageHandler(filters.VIDEO | filters.PHOTO | filters.Document.ALL, handle_upload))  # PATCH-10
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.job_queue.run_repeating(main_timer, interval=60, first=10)
 
-    logger.info("Путь через эпохи v3.0 + PATCH-10 запущен")
+    logger.info("Путь через эпохи v3.0 + PATCH-12 запущен")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
