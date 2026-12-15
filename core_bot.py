@@ -789,8 +789,7 @@ def rank_status_text(data: dict) -> str:
             logger.error(f"habits status: {e}")
 
     if rank.get("grain"):
-        lines.append(f"🌾 Шаги: {grain.steps(data)}/150 · закрыто дел: {deeds}/{grain.deed_limit(rank)}")
-        lines.append(f"🌾 Зарубки текущего дела в Telegram: {data.get('stones_in_deed', 0)}/5")
+        lines.append(grain.progress_line(data, rank))
     if rank.get("grain") or data.get("grain_rewards"):
         lines.append(grain.summary(data))
 
@@ -961,8 +960,9 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Главное меню — список всех команд"""
     if get_rank_data(load_data()["rank_index"]).get("grain"):
         await update.message.reply_text(
-            "📋 ДЕРЖАТЕЛЬ ЗЕРНА\n\n"
+            "📋 ДЕРЖАТЕЛЬ ЗЕРНА · PATCH-13\n\n"
             "🌾 /step — Зарубка (+4 ч) · ⚒️ /done — закрыть дело (+12 ч)\n"
+            "Отмечай шаги любых дел подряд. Нажимай «Сделано», когда закончишь дело. Число шагов при этом не меняется.\n"
             f"{grain.IMPORT_HINT}\n"
             "/status — ход ранга · /balance — остаток долга\n"
             "/stash — запасы · /keys — ключи\n"
@@ -1155,7 +1155,8 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         last = TIMEZONE.localize(last)
     data["last_deed_time"] = (last + timedelta(hours=12)).isoformat()   # PATCH-8: дело = +12ч
     data["hunger_notified"] = False
-    stones.on_done(data)                       # PATCH-8: кладка закрыта
+    if not grain_rank:
+        stones.on_done(data)                   # PATCH-8: кладка закрыта
     granary_line = sower.on_done(data, rank)   # PATCH-9: поле → взнос в житницу
     if not save_data(data):
         await update.message.reply_text("Не удалось сохранить дело. Проверь /status и повтори.")
@@ -1178,7 +1179,7 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if grain_rank:
         msg = (
             f"⚒️ {phrase}\n\n"
-            f"🌾 Норма: {min(deeds, needed)}/{needed} · закрыто: {deeds}/{grain.deed_limit(rank)}\n"
+            f"{grain.progress_line(data, rank)} · норма: {min(deeds, needed)}/{needed}\n"
             f"{grain_line} · долг: {data['penalty_pool']}"
         )
     elif rank["deeds_needed"] > 0:
@@ -1273,10 +1274,8 @@ async def cmd_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if grain.steps(data) >= grain.deed_limit(rank) * grain.STEPS_PER_DEED:
             await update.message.reply_text("🌾 Все 150 шагов учтены. Закрытые дела смотри в /status.")
             return
-        if data.get("stones_in_deed", 0) >= grain.STEPS_PER_DEED:
-            await update.message.reply_text("🌾 Пять зарубок готовы. Нажми «⚒️ Сделано» для этого дела.")
-            return
         grain.record_step(data)
+        stones.record_activity(data, rank, now_msk().hour)
     last = datetime.fromisoformat(data.get("last_deed_time") or now_msk().isoformat())
     if last.tzinfo is None:
         last = TIMEZONE.localize(last)
@@ -1285,11 +1284,14 @@ async def cmd_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         data["last_deed_time"] = (max(last, now_msk()) + timedelta(hours=4)).isoformat()   # PATCH-8: камень = +4ч
     data["hunger_notified"] = False
-    needed = effective_deeds_needed(data)
-    deeds = min(data["rank_deeds"], needed) if grain_rank else data["rank_deeds"]
-    msg = stones.add_stone(data, rank, now_msk().hour, deeds, needed)
     if grain_rank:
-        msg += f"\n\n🌾 +4 ч сытости · +1 право открыть запас"
+        msg = (
+            f"🌾 {random.choice(rank['step_phrases'])} Сегодня в Telegram: {data['stones_today']}.\n"
+            f"{grain.progress_line(data, rank)}\n"
+            "⏱ +4 ч сытости · +1 право открыть запас"
+        )
+    else:
+        msg = stones.add_stone(data, rank, now_msk().hour, data["rank_deeds"], effective_deeds_needed(data))
     _coin = rank.get("coin")                                   # PATCH-11: обряд = монетка
     if _coin:
         data["coins"] = int(data.get("coins", 0)) + 1
@@ -2814,7 +2816,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.job_queue.run_repeating(main_timer, interval=60, first=10)
 
-    logger.info("Путь через эпохи v3.0 + PATCH-12 запущен")
+    logger.info("Путь через эпохи v3.0 + PATCH-13 запущен")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":

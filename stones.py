@@ -36,13 +36,17 @@ def wall_bar(deeds: int, needed: int, icon: str = "🧱") -> str:
     needed = max(needed, 1)
     return icon * min(deeds, needed) + "▫️" * max(0, needed - deeds)
 
-def add_stone(data: dict, rank: dict, hour: int, deeds: int, needed: int) -> str:
+def record_activity(data: dict, rank: dict, hour: int) -> None:
+    """Общие счётчики для вечерней сводки, без привязки шага к делу."""
     ensure_keys(data)
     data["stones_total"] += 1
     data["stones_rank"] += 1
     data["stones_today"] += 1
-    data["stones_in_deed"] = min(5, data["stones_in_deed"] + 1)
     data["stones_slots"][slot_of(hour, rank)] += 1
+
+def add_stone(data: dict, rank: dict, hour: int, deeds: int, needed: int) -> str:
+    record_activity(data, rank, hour)
+    data["stones_in_deed"] = min(5, data["stones_in_deed"] + 1)
     phrase = random.choice(rank.get("step_phrases", ["Шаг сделан."]))
     inb = data["stones_in_deed"]
     w = rank.get("words", {})                                   # PATCH-9: словарь ранга

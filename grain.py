@@ -98,11 +98,16 @@ def state(data: dict) -> dict:
 
 
 def steps(data: dict) -> int:
-    return max(
-        data.get("grain_progress", {}).get("steps", 0),
-        data.get("grain_live_steps", 0),
-        data["rank_deeds"] * STEPS_PER_DEED,
-    )
+    """В Telegram нет номера дела. Считаем только отмеченные шаги."""
+    imported = data.get("grain_progress", {})
+    legacy = data.get("stones_rank", 0) if not imported else 0
+    return max(imported.get("steps", 0), data.get("grain_live_steps", legacy))
+
+
+def progress_line(data: dict, rank: dict) -> str:
+    limit = deed_limit(rank)
+    return (f"🌾 Шаги: {steps(data)}/{limit * STEPS_PER_DEED} · "
+            f"закрыто дел: {data['rank_deeds']}/{limit}")
 
 
 def record_step(data: dict):
@@ -113,9 +118,6 @@ def record_step(data: dict):
 
 def record_deed(data: dict, rank: dict) -> str:
     completed = data["rank_deeds"] + 1
-    slots = data.get("stones_in_deed", 0)
-    limit = deed_limit(rank) * STEPS_PER_DEED
-    live_steps = min(limit, max(completed * STEPS_PER_DEED, steps(data) + max(0, STEPS_PER_DEED - slots)))
     rewards = data.setdefault("grain_rewards", state(data))
     live_keys = data.setdefault("grain_live_keys", {})
     if not data.get("grain_progress") and not live_keys:
@@ -125,8 +127,7 @@ def record_deed(data: dict, rank: dict) -> str:
     room = str(randrange(len(rank["grain"]["rooms"])))
     live_keys[str(completed)] = room
     rewards["keys"][room] = rewards["keys"].get(room, 0) + 1
-    rewards["earned"] = live_steps + completed
-    data["grain_live_steps"] = live_steps
+    rewards["earned"] = steps(data) + completed
     data["grain_live_deeds"] = completed
     data["penalty_pool"] = debt(completed, rank)
     return f"🔑 Ключ: {rank['grain']['rooms'][int(room)]} · права на запасы: {available(rewards)}"
@@ -135,7 +136,7 @@ def record_deed(data: dict, rank: dict) -> str:
 def merge_snapshot(data: dict, snapshot: dict) -> int:
     old = data.get("grain_progress", {})
     manual_deeds = data.get("grain_live_deeds", data["rank_deeds"] if not old else 0)
-    manual_steps = data.get("grain_live_steps", manual_deeds * STEPS_PER_DEED)
+    manual_steps = data.get("grain_live_steps", steps(data) if not old else 0)
     imported_deeds = snapshot["completed"]
     if manual_deeds and imported_deeds < old.get("completed", 0):
         raise ValueError("В этой выгрузке закрыто меньше дел, а в боте есть свои отметки. Сверь дела в HTML и боте.")
@@ -153,11 +154,9 @@ def merge_snapshot(data: dict, snapshot: dict) -> int:
     data["grain_live_keys"] = remaining_keys
     data["grain_live_deeds"] = manual_deeds if manual_deeds > imported_deeds else 0
     data["grain_live_steps"] = manual_steps if manual_steps > snapshot["steps"] else 0
-    if imported_deeds > old.get("completed", 0) and not data["grain_live_steps"] and not data["grain_live_deeds"]:
-        data["stones_in_deed"] = 0
-    rewards["earned"] = max(snapshot["steps"], manual_steps, completed * STEPS_PER_DEED) + completed
-    data["grain_rewards"] = rewards
     data["grain_progress"] = {key: snapshot[key] for key in ("saved", "steps", "completed")}
+    rewards["earned"] = steps(data) + completed
+    data["grain_rewards"] = rewards
     return completed
 
 
